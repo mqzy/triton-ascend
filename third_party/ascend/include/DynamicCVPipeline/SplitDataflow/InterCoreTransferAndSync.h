@@ -193,14 +193,16 @@ private:
                              DependencyInfo &dep,
                              mlir::Operation **consumedDataOp = nullptr);
   TransferPipeConfig getTransferPipeConfig(Operation *transferOp,
-                                           bool isStoreDirectly = false);
+                                           bool isStoreDirectly = false,
+                                           bool hasStoreThroughCompute = false);
   void insertInterCoreSync(mlir::OpBuilder &builder,
                            mlir::Operation *transferOp, DependencyInfo &dep,
                            TransferSyncInsertPoint &insertPoint, int flag,
                            mlir::Location loc, int transferIndex,
                            FlagIdReuseManager &flagIdReuseManager,
                            mlir::Operation *consumedDataOp = nullptr,
-                           bool isStoreDirectly = false);
+                           bool isStoreDirectly = false,
+                           bool hasStoreThroughCompute = false);
   void insertMemDepSync(mlir::OpBuilder &builder, DependencyInfo &dep,
                         TransferSyncInsertPoint &insertPoint, int flag,
                         mlir::Location loc, bool isCubeToVector,

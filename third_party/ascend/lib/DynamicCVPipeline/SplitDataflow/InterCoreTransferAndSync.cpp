@@ -1262,8 +1262,8 @@ Operation *InterCoreTransferAndSyncPass::insertCubeToVectorTransfer(
 }
 
 TransferPipeConfig
-InterCoreTransferAndSyncPass::getTransferPipeConfig(Operation *transferOp,
-                                                    bool isStoreDirectly) {
+InterCoreTransferAndSyncPass::getTransferPipeConfig(
+    Operation *transferOp, bool isStoreDirectly, bool hasStoreThroughCompute) {
   auto cubeCoreAttr =
       hivm::TCoreTypeAttr::get(module.getContext(), hivm::TCoreType::CUBE);
   auto vecCoreAttr =
@@ -1287,7 +1287,11 @@ InterCoreTransferAndSyncPass::getTransferPipeConfig(Operation *transferOp,
     } else {
       config.forReadTPipe = pipeFixAttr;
       config.forReadPipe = pipeVAttr;
-      config.forWriteTPipe = pipeVAttr;
+      // Only widen the release to MTE3 when a write-back DMA may still be
+      // reading the slot; doing it unconditionally breaks multi-consumer
+      // cases where the value feeds a loop-carried accumulator, not a store.
+      config.forWriteTPipe =
+          hasStoreThroughCompute ? pipeMte3Attr : pipeVAttr;
       config.forWritePipe = pipeFixAttr;
       config.srcCoreAttr = cubeCoreAttr;
       config.dstCoreAttr = vecCoreAttr;
@@ -1315,6 +1319,50 @@ InterCoreTransferAndSyncPass::getTransferPipeConfig(Operation *transferOp,
     config.dstCoreType = CVPipeline::kCoreTypeCube;
   }
   return config;
+}
+
+// Conservative extension of isStoreDirectlyInUserChain: also traverse
+// same-block pure compute ops so a chain like fixpipe -> addf/mulf -> store is
+// recognized. Only used to widen the release pipe, never the read pipe.
+static bool chainReachesStoreThroughCompute(Value root) {
+  Block *rootBlock = root.getParentBlock();
+  llvm::SmallVector<Value> workList = {root};
+  llvm::DenseSet<Value> visited;
+  while (!workList.empty()) {
+    Value currVal = workList.pop_back_val();
+    if (!visited.insert(currVal).second) {
+      continue;
+    }
+    for (Operation *user : currVal.getUsers()) {
+      if (CVPipeline::isStoreLike(user)) {
+        return true;
+      }
+      if (CVPipeline::isViewLike(user) || CVPipeline::isZeroAdd(user) ||
+          user->hasAttr(CVPipeline::kForMayNotExec)) {
+        for (Value result : user->getResults()) {
+          workList.push_back(result);
+        }
+        continue;
+      }
+      if (user->getBlock() == rootBlock && user->getNumResults() > 0 &&
+          mlir::isMemoryEffectFree(user)) {
+        for (Value result : user->getResults()) {
+          workList.push_back(result);
+        }
+        continue;
+      }
+      // Leaving an scf.if region is fine; leaving a loop body is not, since
+      // the loop-carried value would make us follow unrelated post-loop users.
+      if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
+        if (auto ifOp = dyn_cast<scf::IfOp>(yieldOp->getParentOp())) {
+          for (Value result : ifOp.getResults()) {
+            workList.push_back(result);
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 // Check if a value fixpiped to ub is directly connected to a storage op
@@ -1361,7 +1409,8 @@ void InterCoreTransferAndSyncPass::insertInterCoreSync(
     OpBuilder &builder, Operation *transferOp, DependencyInfo &dep,
     TransferSyncInsertPoint &insertPoint, int flag, Location loc,
     int transferIndex, FlagIdReuseManager &flagIdReuseManager,
-    Operation *consumedDataOp, bool isStoreDirectly) {
+    Operation *consumedDataOp, bool isStoreDirectly,
+    bool hasStoreThroughCompute) {
   LOG_DEBUG("Inserting inter-core synchronization for transferOp: "
             << *transferOp << "\n");
   if (dep.flagId < 0) {
@@ -1374,7 +1423,8 @@ void InterCoreTransferAndSyncPass::insertInterCoreSync(
   int consumerBlockId =
       CVPipeline::getOpBlockId(insertPoint.consStart).value_or(-1);
 
-  auto config = getTransferPipeConfig(transferOp, isStoreDirectly);
+  auto config =
+      getTransferPipeConfig(transferOp, isStoreDirectly, hasStoreThroughCompute);
 
   builder.setInsertionPointAfter(transferOp);
   auto setOpForRead = builder.create<SyncBlockSetOp>(
@@ -2069,8 +2119,10 @@ LogicalResult InterCoreTransferAndSyncPass::handleCubeToVector(
   }
   int flagId = dep.flagId;
 
-  bool isStoreDirectly =
-      isStoreDirectlyInUserChain(consumedDataOp->getResult(0));
+  Value consumedVal = consumedDataOp->getResult(0);
+  bool isStoreDirectly = isStoreDirectlyInUserChain(consumedVal);
+  bool hasStoreThroughCompute =
+      !isStoreDirectly && chainReachesStoreThroughCompute(consumedVal);
 
   if (dep.consumerBlockId == dep.iniConsumerBlockId) {
     auto newconsumerPoint = getConsumerWaitPoint(transferIndex);
@@ -2089,7 +2141,7 @@ LogicalResult InterCoreTransferAndSyncPass::handleCubeToVector(
   }
   insertInterCoreSync(builder, transferOp, dep, insertPoint, flagId, loc,
                       transferIndex, flagIdReuseManager, consumedDataOp,
-                      isStoreDirectly);
+                      isStoreDirectly, hasStoreThroughCompute);
 
   transferIndex++;
   LOG_DEBUG("Inserted C->V transfer and sync: block "

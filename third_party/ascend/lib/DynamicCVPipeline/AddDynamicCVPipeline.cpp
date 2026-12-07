@@ -50,6 +50,7 @@
 #include "ascend/include/DynamicCVPipeline/ProtectTcbReuse.h"
 #include "ascend/include/DynamicCVPipeline/RemoveAttributes.h"
 #include "ascend/include/DynamicCVPipeline/SeparateMemoryFromComputePass.h"
+#include "ascend/include/DynamicCVPipeline/SplitDataflow/FoldSingletonExtract.h"
 #include "ascend/include/DynamicCVPipeline/SplitDataflowPass.h"
 #include "ascend/include/DynamicCVPipeline/StandardizeOp.h"
 
@@ -83,6 +84,10 @@ static inline void addPasses(OpPassManager &pm, bool outerMainLoop) {
   pm.addPass(createPlanComputeBlockPass());
   pm.addPass(createComputeBlockOptPass());
   pm.addPass(createSplitDataflowPass());
+
+  // Fold single-element tensor elementwise chains back to scalars so the CV
+  // split does not leave a tensor op inside the CUBE scope.
+  pm.addPass(createFoldSingletonExtractPass());
   pm.addPass(createAnalyzeDataFlowPass());
   pm.addPass(createProtectTcbReusePass());
   pm.addPass(createAllocMultiCachePass());

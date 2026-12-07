@@ -23,7 +23,10 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/Debug.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Rewrite/FrozenRewritePatternSet.h"
@@ -236,6 +239,81 @@ private:
   llvm::SetVector<Operation *> recentInserts;
 };
 
+/// Fold `tensor.extract` of a single-element elementwise op back to a scalar
+/// op.  The CV split can keep a loop-carried scalar as
+/// `tensor.insert -> elementwise arith : tensor<1xT> -> tensor.extract`; the
+/// CUBE side cannot execute the tensor op and the extract is later lowered
+/// into a workspace round trip, which breaks the loop trip count.  Folding to
+/// a scalar lets each scope compute the value locally.
+struct FoldExtractOfSingletonElementwise
+    : public OpRewritePattern<tensor::ExtractOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  static Value getSingletonScalar(Value value, PatternRewriter &rewriter) {
+    if (auto cst = value.getDefiningOp<arith::ConstantOp>()) {
+      auto dense = dyn_cast<DenseElementsAttr>(cst.getValue());
+      if (!dense || dense.getNumElements() != 1)
+        return Value();
+      auto elemTy = cast<ShapedType>(dense.getType()).getElementType();
+      auto splat = dyn_cast<TypedAttr>(dense.getSplatValue<Attribute>());
+      if (!splat)
+        return Value();
+      return rewriter.create<arith::ConstantOp>(cst.getLoc(), elemTy, splat)
+          .getResult();
+    }
+    if (auto insert = value.getDefiningOp<tensor::InsertOp>()) {
+      if (!isa<RankedTensorType>(insert.getScalar().getType()))
+        return insert.getScalar();
+    }
+    if (auto fill = value.getDefiningOp<linalg::FillOp>()) {
+      auto inputs = fill.getDpsInputs();
+      if (inputs.size() == 1 && !isa<RankedTensorType>(inputs[0].getType()))
+        return inputs[0];
+    }
+    return Value();
+  }
+
+  LogicalResult matchAndRewrite(tensor::ExtractOp extract,
+                                PatternRewriter &rewriter) const override {
+    auto tensorTy = dyn_cast<RankedTensorType>(extract.getTensor().getType());
+    if (!tensorTy || tensorTy.getRank() != 1 ||
+        tensorTy.getNumElements() != 1)
+      return failure();
+    auto indices = extract.getIndices();
+    if (indices.size() != 1)
+      return failure();
+    auto indexCst = indices[0].getDefiningOp<arith::ConstantOp>();
+    if (!indexCst || !isa<IntegerAttr>(indexCst.getValue()))
+      return failure();
+
+    Operation *producer = extract.getTensor().getDefiningOp();
+    if (!producer || producer->getNumRegions() != 0 ||
+        producer->getNumResults() != 1 || producer->getNumOperands() == 0 ||
+        !isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
+             arith::AddIOp, arith::SubIOp, arith::MulIOp>(producer))
+      return failure();
+
+    SmallVector<Value> scalars;
+    for (Value operand : producer->getOperands()) {
+      Value scalar = getSingletonScalar(operand, rewriter);
+      if (!scalar)
+        return failure();
+      scalars.push_back(scalar);
+    }
+
+    SmallVector<Type, 1> resultTypes{tensorTy.getElementType()};
+    OperationState state(extract.getLoc(), producer->getName(), scalars,
+                         resultTypes, producer->getAttrs());
+    Operation *folded = rewriter.create(state);
+    for (NamedAttribute attr : extract->getAttrs()) {
+      if (!folded->hasAttr(attr.getName()))
+        folded->setAttr(attr.getName(), attr.getValue());
+    }
+    rewriter.replaceOp(extract, folded->getResults());
+    return success();
+  }
+};
+
 static void populateCanonicalizationPatterns(MLIRContext *ctx,
                                              RewritePatternSet &patterns) {
   for (Dialect *dialect : ctx->getLoadedDialects()) {
@@ -245,6 +323,8 @@ static void populateCanonicalizationPatterns(MLIRContext *ctx,
   for (RegisteredOperationName opName : ctx->getRegisteredOperations()) {
     opName.getCanonicalizationPatterns(patterns, ctx);
   }
+
+  patterns.add<FoldExtractOfSingletonElementwise>(ctx);
 }
 
 } // namespace
